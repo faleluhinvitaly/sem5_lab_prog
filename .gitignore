@@ -1,0 +1,11 @@
+node
+node.x86_64
+node.aarch64
+node.armv7
+fuzz_cfg
+fuzz_cfg_vuln
+fuzz_in.ini
+crashes/
+core
+core.*
+timer-m*.csv
