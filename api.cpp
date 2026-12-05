@@ -1,3 +1,6 @@
+// api.cpp - реализация API. Сырой Ethernet, свой EtherType.
+// Если собрать с -DVULN, в разборе имени карты останется настоящая ошибка (для фаззинга).
+
 #include "api.h"
 #include <cstdio>
 #include <cstdlib>
@@ -5,6 +8,7 @@
 #include <cerrno>
 #include <ctime>
 #include <unistd.h>
+#include <sched.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -37,6 +41,7 @@ void cfg_default(Config *c) {
     c->nodes = 10; c->machines = 2; c->machine = 0;
     snprintf(c->iface, sizeof c->iface, "eth0");
     c->cycles = 10000; c->size = 1024; c->slot_us = 9; c->window_us = 200; c->crash_at = 0;
+    c->time_s = 0; c->cpu = CPU_AUTO; c->hist_us = 10;
 }
 
 static int fail(char *err, int errlen, const char *fmt, const char *a) {
@@ -55,6 +60,23 @@ static int to_num(const char *key, const char *val, long lo, long hi, long *out,
     return 0;
 }
 
+// длительность: число секунд, можно с буквой на конце: 90, 90s, 15m, 2h
+static const long MAX_TIME_S = 7L * 24 * 3600;            // неделя, больше не бывает нужно
+static int to_dur(const char *key, const char *val, long *out, char *err, int errlen) {
+    char num[24];
+    size_t n = strlen(val);
+    if (n == 0 || n >= sizeof num) return fail(err, errlen, "%s: нужно время, например 60, 90s, 5m, 1h", key);
+    memcpy(num, val, n + 1);                              // длину проверили выше, влезает
+    long mul = 1;
+    if (num[n - 1] == 's')      { mul = 1;    num[--n] = 0; }
+    else if (num[n - 1] == 'm') { mul = 60;   num[--n] = 0; }
+    else if (num[n - 1] == 'h') { mul = 3600; num[--n] = 0; }
+    long x;
+    if (to_num(key, num, 0, MAX_TIME_S / mul, &x, err, errlen)) return -1;
+    *out = x * mul;
+    return 0;
+}
+
 int cfg_set(Config *c, const char *key, const char *val, char *err, int errlen) {
     long x;
     if (!strcmp(key, "nodes"))     { if (to_num(key, val, 2, MAX_NODES, &x, err, errlen)) return -1; c->nodes = x; }
@@ -65,6 +87,12 @@ int cfg_set(Config *c, const char *key, const char *val, char *err, int errlen) 
     else if (!strcmp(key, "slot_us"))   { if (to_num(key, val, 0, 100000, &x, err, errlen)) return -1; c->slot_us = x; }
     else if (!strcmp(key, "window_us")) { if (to_num(key, val, 1, 10000000L, &x, err, errlen)) return -1; c->window_us = x; }
     else if (!strcmp(key, "crash_at"))  { if (to_num(key, val, 0, 1000000000L, &x, err, errlen)) return -1; c->crash_at = x; }
+    else if (!strcmp(key, "time"))      { if (to_dur(key, val, &x, err, errlen)) return -1; c->time_s = x; }
+    else if (!strcmp(key, "hist_us"))   { if (to_num(key, val, 1, 10000, &x, err, errlen)) return -1; c->hist_us = x; }
+    else if (!strcmp(key, "cpu")) {
+        if (!strcmp(val, "auto")) c->cpu = CPU_AUTO;          // последнее доступное ядро
+        else { if (to_num(key, val, -1, 1023, &x, err, errlen)) return -1; c->cpu = x; }   // -1 = не привязывать
+    }
     else if (!strcmp(key, "iface")) {
 #ifdef VULN
         char buf[16];
@@ -126,7 +154,7 @@ int net_init(Net *n, const Config *c) {
     if (n->fd < 0) { perror("socket (а sudo где?)"); return -1; }
     int ifindex = if_nametoindex(c->iface);
     if (!ifindex) { printf("нет карты %s, смотри ls /sys/class/net\n", c->iface); return -1; }
-    struct ifreq ifr; memset(&ifr, 0, sizeof ifr); strncpy(ifr.ifr_name, c->iface, IFNAMSIZ - 1);
+    struct ifreq ifr; memset(&ifr, 0, sizeof ifr); snprintf(ifr.ifr_name, IFNAMSIZ, "%s", c->iface);
     ioctl(n->fd, SIOCGIFHWADDR, &ifr);
     struct sockaddr_ll sll; memset(&sll, 0, sizeof sll);
     sll.sll_family = AF_PACKET; sll.sll_protocol = htons(ETYPE); sll.sll_ifindex = ifindex;
@@ -158,7 +186,7 @@ int net_recv(Net *n, unsigned type_mask, uint64_t deadline_ns, Frame *out) {
         if (r < OFF) continue;
         Hdr *h = (Hdr *)(n->rx + ETH);
         if (h->id % n->machines == n->machine) continue;
-        if (type_mask & (1u << h->type)) {
+        if (h->type < 32 && (type_mask & (1u << h->type))) {   // сдвиг на 32 и больше в C++ запрещён
             out->type = h->type; out->id = h->id; out->cycle = h->cycle;
             out->data = n->rx + OFF; out->len = (int)r - OFF;
             return 1;
@@ -168,3 +196,24 @@ int net_recv(Net *n, unsigned type_mask, uint64_t deadline_ns, Frame *out) {
 }
 
 void net_close(Net *n) { if (n->fd > 0) close(n->fd); n->fd = -1; }
+
+// ================= процессор =================
+
+// Программа однопоточная, но Linux может перекидывать её с ядра на ядро. Каждый переезд -
+// остывший кэш и лишние микросекунды. Поэтому прибиваем её к одному ядру.
+int cpu_pin(int cpu, int *ncpu, char *err, int errlen) {
+    cpu_set_t can;                                        // ядра, на которых нам вообще разрешено работать
+    CPU_ZERO(&can);
+    if (sched_getaffinity(0, sizeof can, &can)) return fail(err, errlen, "%s", "не узнать, какие ядра доступны");
+    if (ncpu) *ncpu = CPU_COUNT(&can);
+    if (cpu == CPU_AUTO)                                  // берём последнее: на нулевое часто валятся прерывания
+        for (int i = CPU_SETSIZE - 1; i >= 0; i--) if (CPU_ISSET(i, &can)) { cpu = i; break; }
+    if (cpu < 0 || cpu >= CPU_SETSIZE || !CPU_ISSET(cpu, &can)) {
+        if (err && errlen > 0) snprintf(err, errlen, "ядра %d нет, доступно ядер: %d (номера с 0)", cpu, CPU_COUNT(&can));
+        return -1;
+    }
+    cpu_set_t one;
+    CPU_ZERO(&one); CPU_SET(cpu, &one);
+    if (sched_setaffinity(0, sizeof one, &one)) return fail(err, errlen, "%s", "не получилось привязать к ядру");
+    return cpu;
+}

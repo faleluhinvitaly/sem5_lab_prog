@@ -1,3 +1,7 @@
+#!/usr/bin/env python3
+# fuzz.py - берёт обычный config.ini, случайно его портит и скармливает загрузчику.
+# запуск: python3 fuzz.py <программа-обёртка> [сколько раз=20000] [config.ini]
+# те файлы, на которых программа упала или зависла, сохраняются в папку crashes/
 import os, random, subprocess, sys
 
 prog  = sys.argv[1]
