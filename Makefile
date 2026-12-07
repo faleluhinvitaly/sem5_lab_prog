@@ -1,5 +1,5 @@
 CXX ?= g++
-CXXFLAGS = -O2 -g -Wall
+CXXFLAGS = -O3 -g -Wall -fno-strict-aliasing
 
 all: node fuzz_cfg
 
@@ -19,6 +19,10 @@ fuzz: fuzz_cfg fuzz_cfg_vuln
 	python3 fuzz.py ./fuzz_cfg 5000
 	rm -rf crashes
 	python3 fuzz.py ./fuzz_cfg_vuln 5000
+
+# сборка PDF-версии Программы-методики испытаний (PMI.md -> PMI.pdf)
+pdf:
+	sh build_pdf.sh PMI.md PMI.pdf
 
 clean:
 	rm -f node fuzz_cfg fuzz_cfg_vuln fuzz_cfg_asan fuzz_in.ini timer-m*.csv late-m*.csv hist-m*.csv report-m*.txt core* && rm -rf crashes

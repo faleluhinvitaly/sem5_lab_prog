@@ -17,6 +17,7 @@
 #include <cmath>
 #include <csignal>
 #include <ctime>
+#include <sys/mman.h>
 #include <vector>
 #include <algorithm>
 
@@ -173,15 +174,23 @@ int main(int argc, char **argv) {
     const uint8_t *payload = (const uint8_t *)out.data();   // что шлём, в байтах
     std::vector<uint64_t> arr(V);                           // когда пришёл пакет каждого узла, нс от старта круга
 
+    mlockall(MCL_CURRENT | MCL_FUTURE);                     // фиксируем память в ОЗУ, чтобы не было page fault
+
     char fname[32], lname[32], hname[32], rname[32];
     snprintf(fname, sizeof fname, "timer-m%d.csv", me);
     snprintf(lname, sizeof lname, "late-m%d.csv", me);
     snprintf(hname, sizeof hname, "hist-m%d.csv", me);
     snprintf(rname, sizeof rname, "report-m%d.txt", me);
-    FILE *f = fopen(fname, "w");
-    if (f) fprintf(f, "cycle,exchange_us,complete\n");
-    FILE *fl = fopen(lname, "w");
-    if (fl) fprintf(fl, "cycle,clock,status,exchange_us,over_us,start_delay_us,last_node,last_node_us,missing_nodes\n");
+    FILE *f = cfg.logs ? fopen(fname, "w") : nullptr;
+    if (f) {
+        setvbuf(f, nullptr, _IOFBF, 4 * 1024 * 1024);       // 4 МБ буфер: не сбрасываем на диск в горячем цикле
+        fprintf(f, "cycle,exchange_us,complete\n");
+    }
+    FILE *fl = cfg.logs ? fopen(lname, "w") : nullptr;
+    if (fl) {
+        setvbuf(fl, nullptr, _IOFBF, 256 * 1024);
+        fprintf(fl, "cycle,clock,status,exchange_us,over_us,start_delay_us,last_node,last_node_us,missing_nodes\n");
+    }
 
     printf("машина %d из %d%s, узлов %d, мои:", me, M, me == 0 ? " (главная)" : "", V);
     for (int j = 0; j < P; j++) printf(" %d", me + M * j);
@@ -290,7 +299,7 @@ int main(int argc, char **argv) {
         }
 
         // раз в 10 секунд главная говорит, что жива
-        if (me == 0 && t_end >= next_note) {
+        if (cfg.logs && me == 0 && t_end >= next_note) {
             next_note += 10 * SEC;
             printf("  прошло %.0f с: кругов %ld, не уложились %ld, потеряно %ld\n",
                    (t_end - t_first) / 1e9, c + 1, late, lost);
@@ -340,7 +349,10 @@ int main(int argc, char **argv) {
         }
         say("не уложились (дольше %ld мкс): %ld, потеряно (не дождались за 20 мс): %ld\n", cfg.window_us, late, lost);
         print_hist(hist, lost, cfg.window_us, cfg.hist_us);
-        say("\nфайлы: %s (каждый круг), %s (опоздания), %s (гистограмма), %s (этот итог)\n", fname, lname, hname, rname);
+        if (cfg.logs)
+            say("\nфайлы: %s (каждый круг), %s (опоздания), %s (гистограмма), %s (этот итог)\n", fname, lname, hname, rname);
+        else
+            say("\nфайлы: %s (гистограмма), %s (этот итог)\n", hname, rname);
         if (me == 0) say("(главная цифра у машины 0, у остальных таймер стартует чуть позже)\n");
         if (g_rep) fclose(g_rep);
     }

@@ -1,11 +1,18 @@
+# Собранные бинарники и временные файлы отладки
 node
-node.x86_64
-node.aarch64
-node.armv7
 fuzz_cfg
 fuzz_cfg_vuln
+fuzz_cfg_asan
 fuzz_in.ini
-crashes/
 core
 core.*
+
+# Результаты прогонов и фаззинга
 timer-m*.csv
+late-m*.csv
+hist-m*.csv
+report-m*.txt
+crashes/
+
+# Сгенерированный PDF (по желанию можно убрать из .gitignore, если нужно хранить PDF в git)
+PMI.pdf

@@ -41,7 +41,7 @@ void cfg_default(Config *c) {
     c->nodes = 10; c->machines = 2; c->machine = 0;
     snprintf(c->iface, sizeof c->iface, "eth0");
     c->cycles = 10000; c->size = 1024; c->slot_us = 9; c->window_us = 200; c->crash_at = 0;
-    c->time_s = 0; c->cpu = CPU_AUTO; c->hist_us = 10;
+    c->time_s = 0; c->cpu = CPU_AUTO; c->hist_us = 10; c->logs = 0;
 }
 
 static int fail(char *err, int errlen, const char *fmt, const char *a) {
@@ -89,6 +89,7 @@ int cfg_set(Config *c, const char *key, const char *val, char *err, int errlen) 
     else if (!strcmp(key, "crash_at"))  { if (to_num(key, val, 0, 1000000000L, &x, err, errlen)) return -1; c->crash_at = x; }
     else if (!strcmp(key, "time"))      { if (to_dur(key, val, &x, err, errlen)) return -1; c->time_s = x; }
     else if (!strcmp(key, "hist_us"))   { if (to_num(key, val, 1, 10000, &x, err, errlen)) return -1; c->hist_us = x; }
+    else if (!strcmp(key, "logs"))      { if (to_num(key, val, 0, 1, &x, err, errlen)) return -1; c->logs = x; }
     else if (!strcmp(key, "cpu")) {
         if (!strcmp(val, "auto")) c->cpu = CPU_AUTO;          // последнее доступное ядро
         else { if (to_num(key, val, -1, 1023, &x, err, errlen)) return -1; c->cpu = x; }   // -1 = не привязывать
@@ -162,6 +163,12 @@ int net_init(Net *n, const Config *c) {
     memcpy(n->sll, &sll, sizeof sll);
     struct ethhdr *eh = (struct ethhdr *)n->tx;               // заголовок для всех кадров один: широковещание
     memset(eh->h_dest, 0xff, 6); memcpy(eh->h_source, ifr.ifr_hwaddr.sa_data, 6); eh->h_proto = htons(ETYPE);
+    int prio = 6;
+    setsockopt(n->fd, SOL_SOCKET, SO_PRIORITY, &prio, sizeof prio);
+#ifdef SO_BUSY_POLL
+    int bp = 50;
+    setsockopt(n->fd, SOL_SOCKET, SO_BUSY_POLL, &bp, sizeof bp);
+#endif
     return 0;
 }
 
@@ -180,8 +187,9 @@ int net_send(Net *n, int type, int id, uint32_t cycle, const uint8_t *data, int 
 
 // ждём чужой кадр нужного типа. свои пропускаем: узел v принадлежит машине v % machines
 int net_recv(Net *n, unsigned type_mask, uint64_t deadline_ns, Frame *out) {
+    unsigned spin = 0;
     while (!g_stop) {
-        if (deadline_ns && now_ns() > deadline_ns) return 0;
+        if (deadline_ns && (++spin & 63u) == 0 && now_ns() > deadline_ns) return 0;
         ssize_t r = recv(n->fd, n->rx, sizeof n->rx, MSG_DONTWAIT);
         if (r < OFF) continue;
         Hdr *h = (Hdr *)(n->rx + ETH);
