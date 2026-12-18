@@ -20,9 +20,10 @@ fuzz: fuzz_cfg fuzz_cfg_vuln
 	rm -rf crashes
 	python3 fuzz.py ./fuzz_cfg_vuln 5000
 
-# сборка PDF-версии Программы-методики испытаний (PMI.md -> PMI.pdf)
+# сборка PDF-версий отчёта и Программы-методики испытаний (pandoc)
 pdf:
 	sh build_pdf.sh PMI.md PMI.pdf
+	sh build_pdf.sh REPORT.md REPORT.pdf
 
 clean:
 	rm -f node fuzz_cfg fuzz_cfg_vuln fuzz_cfg_asan fuzz_in.ini timer-m*.csv late-m*.csv hist-m*.csv report-m*.txt core* && rm -rf crashes
